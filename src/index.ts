@@ -101,7 +101,6 @@ import {
   LIST_PLUGINS_ARGS_SCHEMA,
   LIST_SETTINGS_ARGS_SCHEMA,
   OVERRIDE_SETTING_ARGS_SCHEMA,
-  reloadApplication,
   SET_PLUGIN_ENABLED_ARGS_SCHEMA
 } from './profile';
 import {
@@ -1590,6 +1589,9 @@ class PluginPlayground {
           .then(() => this._loadPlugin(pluginSource, path))
       : this._loadPlugin(pluginSource, path);
     const notifiedNext = next.then(result => {
+      if (result.ok) {
+        this._profile.approvePlugin(normalizedPath, pluginSource);
+      }
       if (shouldNotify) {
         this._notifyPluginLoadResult(result, normalizedPath);
       }
@@ -1609,10 +1611,7 @@ class PluginPlayground {
     return guardedNext;
   }
 
-  private async _loadPluginFromPath(
-    path: string,
-    options: IPluginLoadQueueOptions = {}
-  ): Promise<IPluginLoadResult> {
+  private async _loadPluginFromPath(path: string): Promise<IPluginLoadResult> {
     const normalizedPath = ContentUtils.normalizeContentsPath(path.trim());
     const source = await ContentUtils.readContentsFileAsText(
       this.app.serviceManager,
@@ -1628,60 +1627,92 @@ class PluginPlayground {
         message: `Could not read "${normalizedPath}".`
       };
     }
-    return this._queuePluginLoad(source, normalizedPath, options);
+    return this._queuePluginLoad(source, normalizedPath);
   }
 
   /**
-   * Load the startup plugins, then watch the profile for changes.
+   * Load the approved startup plugins, then watch the profile for changes.
    */
   private async _startProfile(): Promise<void> {
     const profile = this._profile;
     if (!profile.isSupported) {
       return;
     }
-    if (profile.isSafeMode) {
-      const { pending, startupPlugins } = await profile.refresh();
-      const hasProfile =
-        Object.keys(pending).length > 0 || startupPlugins.length > 0;
-      if (profile.isFailedStart && !hasProfile) {
-        return;
-      }
-      Notification.warning(
-        `${
-          profile.isFailedStart ? 'The last start did not complete. ' : ''
-        }Safe mode: the profile is not applied and the startup plugins are not loaded.`,
-        {
-          autoClose: false,
-          actions: [{ label: 'Leave safe mode', callback: reloadApplication }]
-        }
-      );
+    const status = await profile.refresh();
+    const hasProfile =
+      Object.keys(status.pending).length > 0 ||
+      status.startupPlugins.length > 0;
+    if (profile.isFailedStart && !hasProfile) {
       return;
     }
     profile.changed.connect((sender, status) => {
       this._notifyProfileStatus(status);
     });
-    const status = await profile.refresh();
     this._notifyProfileStatus(status);
-    for (const path of status.startupPlugins) {
-      await this._loadPluginFromPath(path, { notifyResult: false });
+    if (profile.isSafeMode) {
+      return;
+    }
+    // A file can change after the refresh, thus the read sources are loaded.
+    for (const [path, source] of profile.approvedStartupPlugins) {
+      await this._queuePluginLoad(source, path, { notifyResult: false });
     }
     profile.completeStart();
   }
 
+  /**
+   * Show how to apply the profile. Notifications show 140 characters at most.
+   */
   private _notifyProfileStatus(status: ProfileManager.IStatus): void {
-    const id = this._reloadNotification;
-    if (!status.reloadRequired) {
-      if (id !== null) {
-        Notification.dismiss(id);
+    const profile = this._profile;
+    const changed = status.unapproved
+      .map(path => path.replace(/^_profile\//, ''))
+      .join(', ');
+    let message = '';
+    let label = 'Reload';
+    if (profile.isSafeMode) {
+      message = changed
+        ? `Safe mode. Before you leave it, check the profile files that changed: ${changed}`
+        : 'Safe mode: the profile is not applied and the startup plugins are not loaded.';
+      if (profile.isFailedStart) {
+        message = `The last start did not complete. ${message}`;
       }
-    } else if (id === null || !Notification.manager.has(id)) {
-      this._reloadNotification = Notification.info(
-        'The profile changed. Reload the page to apply it.',
-        {
-          autoClose: false,
-          actions: [{ label: 'Reload', callback: reloadApplication }]
+      label = 'Leave safe mode';
+    } else if (changed) {
+      message = `Check the profile files that changed, then apply them: ${changed}`;
+      label = 'Apply and reload';
+    } else if (status.reloadRequired) {
+      message = 'The profile changed. Reload the page to apply it.';
+    }
+
+    const notice = this._profileNotice;
+    const isShown = notice !== null && Notification.manager.has(notice.id);
+    if (!message) {
+      if (isShown) {
+        Notification.dismiss(notice.id);
+      }
+      return;
+    }
+    if (isShown && notice.message === message) {
+      return;
+    }
+    const actions = [
+      {
+        label,
+        callback: () => {
+          void profile.approveAndReload();
         }
+      }
+    ];
+    if (isShown) {
+      Notification.update({ id: notice.id, message, actions });
+      notice.message = message;
+    } else {
+      const id = Notification.emit(
+        message,
+        profile.isSafeMode ? 'warning' : 'info',
+        { autoClose: false, actions }
       );
+      this._profileNotice = { id, message };
     }
   }
 
@@ -4407,7 +4438,7 @@ class PluginPlayground {
     LoadedPluginsSidebar.ILoadedPluginRecord
   >();
   private readonly _profile: ProfileManager;
-  private _reloadNotification: string | null = null;
+  private _profileNotice: { id: string; message: string } | null = null;
   private readonly _dynamicSettingPlugins = new Map<
     string,
     ISettingRegistry.ISchema

@@ -9,7 +9,7 @@ import {
 
 import * as React from 'react';
 
-import { ProfileManager, reloadApplication } from './profile';
+import { ProfileManager } from './profile';
 
 export namespace ProfileSidebar {
   export interface IOptions {
@@ -63,6 +63,16 @@ export class ProfileSidebar extends ReactWidget {
           </ul>
         ) : null}
         {this._renderGroup(
+          'Changed files',
+          status.unapproved.map(path => ({
+            label: path,
+            action: 'Open',
+            ariaLabel: `Check ${path}`,
+            icon: launchIcon,
+            run: () => this._onOpenFile(path)
+          }))
+        )}
+        {this._renderGroup(
           'Disabled plugins',
           disabled.map(id => ({
             label: id,
@@ -112,6 +122,9 @@ export class ProfileSidebar extends ReactWidget {
     if (status.safeMode) {
       message = 'Safe mode: the profile is not applied.';
       reloadLabel = 'Leave safe mode';
+    } else if (status.unapproved.length > 0) {
+      message = 'Check the changed files, then apply them.';
+      reloadLabel = 'Apply and reload';
     } else if (status.reloadRequired) {
       message = 'Reload the page to apply the changes.';
       reloadLabel = 'Reload';
@@ -128,7 +141,9 @@ export class ProfileSidebar extends ReactWidget {
           <button
             className="jp-Button jp-mod-styled jp-mod-minimal jp-PluginPlayground-actionButton"
             type="button"
-            onClick={reloadApplication}
+            onClick={() => {
+              void this._manager.approveAndReload();
+            }}
           >
             {reloadLabel}
           </button>

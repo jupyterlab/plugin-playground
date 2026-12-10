@@ -33,6 +33,8 @@ const PLUGINS_DIRECTORY = `${DIRECTORY}/plugins`;
 const CONFIG_DATA_KEY = 'jupyter-config-data';
 const DISABLED_EXTENSIONS_KEY = 'disabledExtensions';
 const SETTINGS_OVERRIDES_KEY = 'settingsOverrides';
+const APPROVED_PLUGINS_KEY_PREFIX =
+  '@jupyterlab/plugin-playground:profile-plugins:';
 const PLUGIN_SOURCE_PATTERN = /\.(?:js|jsx|ts|tsx)$/i;
 const PACKAGE_ENTRY_POINTS = [
   'src/index.ts',
@@ -107,7 +109,7 @@ export const OVERRIDE_SETTING_ARGS_SCHEMA = {
 /**
  * Reload the page, without the safe mode parameter.
  */
-export function reloadApplication(): void {
+function reloadApplication(): void {
   const url = new URL(window.location.href);
   if (url.searchParams.has(SAFE_MODE_PARAMETER)) {
     url.searchParams.delete(SAFE_MODE_PARAMETER);
@@ -166,6 +168,9 @@ export function filterSettingRecords(
  * The files in the `_profile` folder are the source of truth. A copy of
  * the page config is kept in local storage, because the boot script cannot
  * read the contents before the application starts.
+ *
+ * Local storage has only what the user approved. A link can add a file to the
+ * contents, thus a changed file is not applied before an approval.
  */
 export class ProfileManager {
   constructor(options: ProfileManager.IOptions) {
@@ -187,6 +192,7 @@ export class ProfileManager {
       pending: this._bootState?.applied ?? {},
       reloadRequired: false,
       startupPlugins: [],
+      unapproved: [],
       problems: []
     };
     if (this._bootState) {
@@ -233,10 +239,59 @@ export class ProfileManager {
   }
 
   /**
-   * Read the profile files and store the page config for the next start.
+   * The approved startup plugins and their sources, as of the last refresh.
+   */
+  get approvedStartupPlugins(): [string, string][] {
+    return Object.entries(this._sources)
+      .filter(([path]) => !this._status.unapproved.includes(path))
+      .sort(([left], [right]) => left.localeCompare(right));
+  }
+
+  /**
+   * Read the profile files.
    */
   refresh(): Promise<ProfileManager.IStatus> {
     return this._enqueue(() => this._refresh());
+  }
+
+  /**
+   * Approve the profile files for the next start.
+   */
+  approve(): Promise<ProfileManager.IStatus> {
+    this._assertSupported();
+    return this._enqueue(() => this._refresh('all'));
+  }
+
+  /**
+   * Approve the profile files, then reload the page to apply them.
+   */
+  async approveAndReload(): Promise<void> {
+    const { unapproved } = await this.approve();
+    if (unapproved.length === 0) {
+      reloadApplication();
+    }
+  }
+
+  /**
+   * Approve a startup plugin that the user loaded.
+   */
+  approvePlugin(path: string, source: string): void {
+    if (!this._bootState || !path.startsWith(`${PLUGINS_DIRECTORY}/`)) {
+      return;
+    }
+    const key = this._approvedPluginsKey();
+    const approved = readStorage<Record<string, string>>(key) ?? {};
+    if (approved[path] === source) {
+      return;
+    }
+    const problems: string[] = [];
+    writeStorage(key, { ...approved, [path]: source }, problems);
+    if (problems.length > 0) {
+      console.warn(problems[0]);
+    }
+    void this.refresh().catch(error => {
+      console.warn('Failed to refresh the profile.', error);
+    });
   }
 
   /**
@@ -318,6 +373,7 @@ export class ProfileManager {
       throw new Error('The "id" of a plugin or an extension is necessary.');
     }
     return this._enqueue(async () => {
+      const approved = await this._isConfigApproved();
       const file = (await this._readFile(PAGE_CONFIG_FILE, true)) ?? {
         'jupyter-lite-schema-version': 0
       };
@@ -353,7 +409,7 @@ export class ProfileManager {
       }
       file[CONFIG_DATA_KEY] = config;
       await this._writeFile(PAGE_CONFIG_FILE, file);
-      return this._refresh();
+      return this._refresh(approved ? 'config' : null);
     });
   }
 
@@ -371,6 +427,7 @@ export class ProfileManager {
       throw new Error('The "plugin" and the "key" of a setting are necessary.');
     }
     return this._enqueue(async () => {
+      const approved = await this._isConfigApproved();
       if (value !== undefined) {
         const problem = await this._checkOverride(plugin, key, value);
         if (problem) {
@@ -395,7 +452,7 @@ export class ProfileManager {
           await this._writeFile(PAGE_CONFIG_FILE, file);
         }
       }
-      const status = await this._refresh();
+      const status = await this._refresh(approved ? 'config' : null);
       const message = await this._describeUserValue(plugin, key, value);
       return message ? { ...status, message } : status;
     });
@@ -487,11 +544,115 @@ export class ProfileManager {
     }
   }
 
-  private async _refresh(): Promise<ProfileManager.IStatus> {
+  /**
+   * Whether the page config of the files is the approved one.
+   *
+   * A command must not approve a change that it did not make.
+   */
+  private async _isConfigApproved(): Promise<boolean> {
+    return JSONExt.deepEqual(
+      (await this._readPending([])) as ReadonlyJSONValue,
+      this._approvedConfig() as ReadonlyJSONValue
+    );
+  }
+
+  private _approvedConfig(): IPageConfigData {
+    return (
+      readStorage<IPageConfigData>(
+        profileStorageKey(PageConfig.getOption('baseUrl'))
+      ) ?? {}
+    );
+  }
+
+  private _approvedPluginsKey(): string {
+    return `${APPROVED_PLUGINS_KEY_PREFIX}${
+      PageConfig.getOption('baseUrl') || '/'
+    }`;
+  }
+
+  /**
+   * Read the profile files, and approve the page config or all the files.
+   */
+  private async _refresh(
+    approve: 'config' | 'all' | null = null
+  ): Promise<ProfileManager.IStatus> {
     if (!this._bootState) {
       return this._status;
     }
     const problems: string[] = [];
+    const pending = await this._readPending(problems);
+    const sources = await this._readStartupPlugins();
+    // The user approves the files as the last refresh showed them.
+    const seen =
+      JSONExt.deepEqual(
+        pending as ReadonlyJSONValue,
+        this._status.pending as ReadonlyJSONValue
+      ) && JSONExt.deepEqual(sources, this._sources);
+    if (approve === 'config' || (approve === 'all' && seen)) {
+      writeStorage(
+        profileStorageKey(PageConfig.getOption('baseUrl')),
+        pending,
+        problems
+      );
+    }
+    if (approve === 'all' && seen) {
+      writeStorage(this._approvedPluginsKey(), sources, problems);
+    }
+    this._sources = sources;
+
+    const status: ProfileManager.IStatus = {
+      ...this._status,
+      pending,
+      reloadRequired: !JSONExt.deepEqual(
+        this._status.applied as ReadonlyJSONValue,
+        pending as ReadonlyJSONValue
+      ),
+      startupPlugins: Object.keys(sources).sort(),
+      unapproved: this._findUnapproved(pending, sources),
+      problems
+    };
+    const changed = !JSONExt.deepEqual(
+      this._status as unknown as ReadonlyJSONValue,
+      status as unknown as ReadonlyJSONValue
+    );
+    this._status = status;
+    if (changed) {
+      this._changed.emit(status);
+    }
+    return status;
+  }
+
+  /**
+   * Find the files that are different from their approved content.
+   */
+  private _findUnapproved(
+    pending: IPageConfigData,
+    sources: Record<string, string>
+  ): string[] {
+    const { settingsOverrides: overrides = {}, ...config } = pending;
+    const { settingsOverrides: approvedOverrides = {}, ...approvedConfig } =
+      this._approvedConfig();
+    const approvedSources =
+      readStorage<Record<string, string>>(this._approvedPluginsKey()) ?? {};
+    const isEqual = (left: unknown, right: unknown) =>
+      JSONExt.deepEqual(left as ReadonlyJSONValue, right as ReadonlyJSONValue);
+    const sameOverrides = isEqual(overrides, approvedOverrides);
+    return [
+      ...(isEqual(config, approvedConfig) &&
+      (sameOverrides || !this._hasInlineOverrides)
+        ? []
+        : [PAGE_CONFIG_FILE]),
+      ...(sameOverrides ? [] : [OVERRIDES_FILE]),
+      ...Object.keys(sources)
+        .filter(path => sources[path] !== approvedSources[path])
+        .sort()
+    ];
+  }
+
+  /**
+   * Read the page config of the profile files, without the invalid entries.
+   */
+  private async _readPending(problems: string[]): Promise<IPageConfigData> {
     const pageConfig = await this._readFile(PAGE_CONFIG_FILE, false, problems);
     const config: IPageConfigData = {};
     if (pageConfig && CONFIG_DATA_KEY in pageConfig) {
@@ -503,6 +664,7 @@ export class ProfileManager {
         );
       }
     }
+    this._hasInlineOverrides = SETTINGS_OVERRIDES_KEY in config;
     const overrides = await this._validOverrides(
       [
         config[SETTINGS_OVERRIDES_KEY],
@@ -532,27 +694,7 @@ export class ProfileManager {
         delete pending[DISABLED_EXTENSIONS_KEY];
       }
     }
-    this._store(pending, problems);
-
-    const status: ProfileManager.IStatus = {
-      ...this._status,
-      pending,
-      reloadRequired: !JSONExt.deepEqual(
-        this._status.applied as ReadonlyJSONValue,
-        pending as ReadonlyJSONValue
-      ),
-      startupPlugins: await this._findStartupPlugins(),
-      problems
-    };
-    const changed = !JSONExt.deepEqual(
-      this._status as unknown as ReadonlyJSONValue,
-      status as unknown as ReadonlyJSONValue
-    );
-    this._status = status;
-    if (changed) {
-      this._changed.emit(status);
-    }
-    return status;
+    return pending;
   }
 
   /**
@@ -666,48 +808,38 @@ export class ProfileManager {
     return schema;
   }
 
-  private _store(pending: IPageConfigData, problems: string[]): void {
-    const key = profileStorageKey(PageConfig.getOption('baseUrl'));
-    try {
-      if (Object.keys(pending).length > 0) {
-        window.localStorage.setItem(key, JSON.stringify(pending));
-      } else {
-        window.localStorage.removeItem(key);
-      }
-    } catch (error) {
-      problems.push(
-        `The profile could not be stored in the browser: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
-    }
-  }
-
   /**
-   * Find the plugin files and the entry points of the plugin packages.
+   * Read the plugin files and the entry points of the plugin packages.
    */
-  private async _findStartupPlugins(): Promise<string[]> {
+  private async _readStartupPlugins(): Promise<Record<string, string>> {
     const serviceManager = this._app.serviceManager;
     const directory = await ContentUtils.getDirectoryModel(
       serviceManager,
       PLUGINS_DIRECTORY
     );
-    const paths: string[] = [];
+    const sources: Record<string, string> = {};
     for (const item of directory?.content ?? []) {
       const path = ContentUtils.normalizeContentsPath(item.path);
+      let candidates: string[] = [];
       if (item.type === 'file' && PLUGIN_SOURCE_PATTERN.test(item.name)) {
-        paths.push(path);
+        candidates = [path];
       } else if (item.type === 'directory') {
-        for (const entryPoint of PACKAGE_ENTRY_POINTS) {
-          const candidate = `${path}/${entryPoint}`;
-          if (await ContentUtils.getFileModel(serviceManager, candidate)) {
-            paths.push(candidate);
-            break;
-          }
+        candidates = PACKAGE_ENTRY_POINTS.map(
+          entryPoint => `${path}/${entryPoint}`
+        );
+      }
+      for (const candidate of candidates) {
+        const source = await ContentUtils.readContentsFileAsText(
+          serviceManager,
+          candidate
+        );
+        if (source !== null) {
+          sources[candidate] = source;
+          break;
         }
       }
     }
-    return paths.sort();
+    return sources;
   }
 
   /**
@@ -781,6 +913,8 @@ export class ProfileManager {
   private readonly _schemas = new Map<string, ISettingRegistry.ISchema>();
   private readonly _sitePlugins: string[];
   private _required: string[] | null = null;
+  private _sources: Record<string, string> = {};
+  private _hasInlineOverrides = false;
   private _status: ProfileManager.IStatus;
   private _queue: Promise<unknown> = Promise.resolve();
   private _refreshTimer = 0;
@@ -836,6 +970,12 @@ export namespace ProfileManager {
      * The contents paths of the plugins loaded when the application starts.
      */
     startupPlugins: string[];
+    /**
+     * The contents paths of the files that changed outside the commands.
+     *
+     * They are not applied before the user approves them.
+     */
+    unapproved: string[];
     problems: string[];
   }
 
@@ -852,6 +992,34 @@ export namespace ProfileManager {
 
 function isObject(value: unknown): value is JSONRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readStorage<T>(key: string): T | null {
+  try {
+    const stored = window.localStorage.getItem(key);
+    return stored ? (JSON.parse(stored) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Store a value in local storage, or remove it when it is empty.
+ */
+function writeStorage(key: string, value: object, problems: string[]): void {
+  try {
+    if (Object.keys(value).length > 0) {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch (error) {
+    problems.push(
+      `The profile could not be stored in the browser: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
 }
 
 /**

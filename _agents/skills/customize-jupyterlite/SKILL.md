@@ -38,7 +38,7 @@ The profile is a set of files in the `_profile` folder of the file browser. The 
 
 These are the same file formats as the `jupyter-lite.json` and `overrides.json` files of a JupyterLite build. They merge on top of the configuration of the site.
 
-Use the commands below to change the two JSON files. The commands validate the change and return the new state. Edit the files directly only for page config options that have no command.
+Use the commands below to change the two JSON files. The commands validate the change and return the new state. Edit the files directly only for page config options that have no command, because the user must approve a direct edit (step 6).
 
 ## Workflow
 
@@ -47,7 +47,7 @@ All the commands of this skill start with `plugin-playground:`. One `discover_co
 1. Read the current state
 
 - Run `plugin-playground:get-profile`.
-- `pending` is what the next page load applies, `applied` is what this page load applied, `startupPlugins` lists the plugin files, and `problems` lists what was ignored and why.
+- `pending` is what the next page load applies, `applied` is what this page load applied, `startupPlugins` lists the plugin files, `unapproved` lists the changed files that the user must approve, and `problems` lists what was ignored and why.
 
 2. Choose the smallest change
 
@@ -82,6 +82,7 @@ All the commands of this skill start with `plugin-playground:`. One `discover_co
 6. Tell the user to reload
 
 - When the result of a command has `reloadRequired: true`, tell the user to reload the page (a notification with a `Reload` button also shows).
+- When `unapproved` lists files, a reload does not apply them. Tell the user to check these files, then to select `Apply and reload` in the notification. This occurs after a direct edit of a file, and for a startup plugin that you did not load with `plugin-playground:load-as-extension`.
 - Do not reload the page yourself: a reload stops the conversation.
 
 ## Recovery

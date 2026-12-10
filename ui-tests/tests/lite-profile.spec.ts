@@ -55,6 +55,7 @@ interface IProfileStatus {
   pending: Record<string, unknown>;
   reloadRequired: boolean;
   startupPlugins: string[];
+  unapproved: string[];
   problems: string[];
   message?: string;
 }
@@ -412,6 +413,7 @@ test('starts without the profile in safe mode', async ({ page }) => {
     value: DARK_THEME
   });
   await writeFile(page, STARTUP_PLUGIN_FILE, STARTUP_PLUGIN_SOURCE);
+  await executeCommand(page, LOAD_COMMAND, { path: STARTUP_PLUGIN_FILE });
   const body = page.locator('body');
   const statusBar = page.locator('#jp-main-statusbar');
   const marker = page.locator(`#${STARTUP_PLUGIN_MARKER_ID}`);
@@ -542,9 +544,12 @@ test('ignores the invalid entries of files edited by hand', async ({
 
   // The notification shows that the manager watches the files.
   await expect(
-    page.locator('.Toastify__toast', { hasText: 'Reload the page' })
+    page.locator('.Toastify__toast', {
+      hasText: 'jupyter-lite.json, overrides.json'
+    })
   ).toBeVisible();
   const status = await executeCommand(page, GET_PROFILE_COMMAND);
+  expect(status.unapproved).toEqual([PAGE_CONFIG_FILE, OVERRIDES_FILE]);
   expect(status.pending).toEqual({
     appName: 'Customized Lab',
     disabledExtensions: [STATUS_BAR_PLUGIN_ID],
@@ -565,6 +570,57 @@ test('ignores the invalid entries of files edited by hand', async ({
     DARK_THEME
   );
   await expect(page.locator('#jp-main-statusbar')).toHaveCount(0);
+});
+
+test('applies the files that changed outside the commands after an approval', async ({
+  page
+}) => {
+  await openLab(page);
+  const body = page.locator('body');
+  const statusBar = page.locator('#jp-main-statusbar');
+  const marker = page.locator(`#${STARTUP_PLUGIN_MARKER_ID}`);
+
+  // A link can add files to the contents without an action of the user.
+  await writeFile(page, STARTUP_PLUGIN_FILE, STARTUP_PLUGIN_SOURCE);
+  await writeFile(
+    page,
+    OVERRIDES_FILE,
+    JSON.stringify({ [THEMES_PLUGIN_ID]: { theme: DARK_THEME } })
+  );
+  await expect(
+    page.locator('.Toastify__toast', {
+      hasText: 'overrides.json, plugins/marker.ts'
+    })
+  ).toBeVisible();
+
+  // A command does not approve the changes that it did not make.
+  let status = await executeCommand(page, DISABLE_PLUGIN_COMMAND, {
+    id: STATUS_BAR_PLUGIN_ID
+  });
+  expect(status.unapproved).toEqual([
+    PAGE_CONFIG_FILE,
+    OVERRIDES_FILE,
+    STARTUP_PLUGIN_FILE
+  ]);
+
+  await page.reload();
+  await expect(body).toHaveAttribute('data-jp-theme-name', LIGHT_THEME);
+  await expect(statusBar).toBeVisible();
+  await expect(marker).toHaveCount(0);
+
+  await page.sidebar.openTab(PLAYGROUND_SIDEBAR_ID);
+  await expect(
+    page
+      .locator(`#${PROFILE_SECTION_ID}`)
+      .getByRole('button', { name: `Check ${STARTUP_PLUGIN_FILE}` })
+  ).toBeVisible();
+
+  await clickReload(page, 'Apply and reload');
+  await expect(body).toHaveAttribute('data-jp-theme-name', DARK_THEME);
+  await expect(statusBar).toHaveCount(0);
+  await expect(marker).toHaveCount(1);
+  status = await executeCommand(page, GET_PROFILE_COMMAND);
+  expect(status.unapproved).toEqual([]);
 });
 
 test('removes an override that is in the page config file', async ({

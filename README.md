@@ -320,7 +320,9 @@ await app.commands.execute('plugin-playground:override-setting', {
 });
 ```
 
-The state has these fields: `pending` (the page config for the next page load), `applied` (the page config of this page load), `reloadRequired`, `startupPlugins`, and `problems` (the entries that were ignored, with the reason). The result of `plugin-playground:override-setting` also has a `message` when the user set a value for the setting, because this value replaces the default value. A notification with a `Reload` button shows when a reload is necessary, and the `Profile` section of the Plugin Playground sidebar shows the state.
+The state has these fields: `pending` (the page config for the next page load), `applied` (the page config of this page load), `reloadRequired`, `startupPlugins`, `unapproved` (the changed files that need an approval), and `problems` (the entries that were ignored, with the reason). The result of `plugin-playground:override-setting` also has a `message` when the user set a value for the setting, because this value replaces the default value. A notification with a `Reload` button shows when a reload is necessary, and the `Profile` section of the Plugin Playground sidebar shows the state.
+
+A change to the files of the profile needs an approval, because a link can add a file to the file browser. The commands above approve the changes that they make, and `plugin-playground:load-as-extension` approves a startup plugin when it loads the file. For the other changes (for example an edit by hand), a notification gives the changed files. Check the files, then select `Apply and reload`. Until then, the site uses the last approved profile and does not load the changed startup plugins. The `Leave safe mode` button also approves the files.
 
 Safe mode starts the site without the profile and without the startup plugins, so that you can correct the files:
 
