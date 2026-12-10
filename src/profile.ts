@@ -384,6 +384,12 @@ export class ProfileManager {
         ? (config[DISABLED_EXTENSIONS_KEY] as unknown[])
         : [];
       if (current.includes(id) !== enabled) {
+        const extension = id.split(':')[0];
+        if (enabled && current.includes(extension)) {
+          throw new Error(
+            `"${id}" is disabled with its extension. Enable "${extension}" instead.`
+          );
+        }
         const applied = this._status.applied.disabledExtensions ?? [];
         const elsewhere = [
           ...(this._bootState?.siteDisabled ?? []),

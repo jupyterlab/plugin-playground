@@ -302,6 +302,11 @@ test('keeps the changes of commands that run at the same time', async ({
   expect(status.pending.disabledExtensions).toEqual(
     expect.arrayContaining([STATUS_BAR_PLUGIN_ID, TOC_EXTENSION])
   );
+  await expect(
+    executeCommand(page, ENABLE_PLUGIN_COMMAND, {
+      id: `${TOC_EXTENSION}:registry`
+    })
+  ).rejects.toThrow(`Enable "${TOC_EXTENSION}" instead`);
 
   // The name of an extension disables all its plugins.
   await clickReload(page);
